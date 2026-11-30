@@ -72,12 +72,12 @@ curl -fo "${CRASHDIR}/CrashCore.upx" -L https://ghfast.top/https://github.com/Du
 ## 三、 安装 Dashboard 面板
 **Dashboard 面板对应文件名和网址关系如下表：**
 
-| 面板名称           | 文件名                      | 网址                                      |
-| ------------------ | --------------------------- | ----------------------------------------- |
-| Yacd-meta          | `Yacd-meta.tar.gz`          | <https://yacd.metacubex.one>              |
-| metacubexd         | `metacubexd.tar.gz`         | <https://metacubex.github.io/metacubexd/> |
-| zashboard          | `zashboard.tar.gz`          | <https://board.zash.run.place>（已下线）  |
-| sing-box dashboard | `sing-box-dashboard.tar.gz` | <https://sing-box-dashboard.sagernet.org> |
+| 面板名称           | 文件名                      | 网址                                         |
+| ------------------ | --------------------------- | -------------------------------------------- |
+| Yacd-meta          | `Yacd-meta.tar.gz`          | <https://yacd.metacubex.one>                 |
+| metacubexd         | `metacubexd.tar.gz`         | <https://metacubex.github.io/metacubexd/>    |
+| zashboard          | `zashboard.tar.gz`          | ~~<https://board.zash.run.place>~~（已下线） |
+| sing-box dashboard | `sing-box-dashboard.tar.gz` | <https://sing-box-dashboard.sagernet.org>    |
 
 
 连接 SSH 后执行如下命令：
