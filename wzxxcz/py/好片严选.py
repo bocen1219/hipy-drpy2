@@ -2,7 +2,7 @@
 """
 好片严选 haopianwang.com | TVBox Python 爬虫
 
-设计铁律：
+设计铁律（血泪重写版 2025-12-01）：
   - exec 阶段（模块加载）零网络、零线程、零 monkey patch —— 绝不因 exec 超时
     被壳子判死（连静态分类栏一起全空）。所有请求只在接口调用时同步发生。
   - 设备端只有标准库：requests 仅沙箱可选，真机自动降级 None；兜底基类纯标准库。
@@ -21,6 +21,7 @@ import re
 import sys
 import json
 import time
+import html as _html
 import base64
 import threading
 import urllib.parse
@@ -117,7 +118,8 @@ for _c in CLASSES:
 # ---- 正则 ----
 _RE_CARD = re.compile(
     r'<a class="hp-card-poster" href="(/voddetail/\d+\.html)"[^>]*title="([^"]*)"[^>]*>'
-    r'[\s\S]{0,600}?<img[^>]*?(?:src|data-src|data-fallback)="([^"]*)"',
+    r'[\s\S]{0,900}?<img[^>]*?(?:src|data-src|data-fallback)="([^"]*)"'
+    r'[\s\S]{0,400}?<div class="hp-card-sub"[^>]*>([^<]*)</div>',
     re.S | re.I)
 _RE_PAGE_INFO = re.compile(
     r'hp-page-info[^>]*>\s*共\s*(\d+)\s*部影片\s*·\s*当前第\s*(\d+)\s*/\s*(\d+)\s*页')
@@ -125,7 +127,7 @@ _RE_H1 = re.compile(r'<h1[^>]*>([\s\S]*?)</h1>', re.I)
 _RE_LDJSON = re.compile(r'<script type="application/ld\+json">([\s\S]*?)</script>', re.S | re.I)
 _RE_ARCHIVE = re.compile(r'hp-archive-digest[^>]*>([\s\S]*?)</div>', re.S | re.I)
 _RE_SUMMARY = re.compile(r'hp-summary-text[^>]*>([\s\S]*?)</p>', re.S | re.I)
-_RE_DETAIL_TAGS = re.compile(r'class="hp-detail-tag"[^>]*>([^<]+)</a>', re.I)
+_RE_DETAIL_TAGS = re.compile(r'class="hp-detail-tag"[^>]*>([^<]+)</(?:a|span)>', re.I)
 _RE_SOURCE_TAB = re.compile(r'data-line-raw-name="([^"]+)"', re.I)
 _RE_PLAYER_CFG = re.compile(r'window\.HP_PLAYER_CONFIG\s*=\s*(\{[\s\S]*?\});', re.S)
 _RE_IFRAME = re.compile(r'<iframe[^>]*src="([^"]+)"', re.I)
@@ -134,23 +136,57 @@ _RE_DESC_META = re.compile(
 _RE_OG_IMAGE = re.compile(
     r'<meta[^>]*property="og:image"[^>]*content="([^"]*)"', re.I)
 _RE_MAIN_IMG = re.compile(r'fetchpriority="high"[^>]*?src="([^"]*)"', re.I)
+# 正文元信息行：导演/主演在 .hp-detail-lines 的 data-hp-person-links span 里，
+# 比 ld+json 更全（ld+json 常只列前5位）；网站 JS 对主演 split→去重→取前10位显示。
+_RE_PERSON_LINE = re.compile(
+    r'<strong>\s*(导演|主演|導演)\s*[：:]\s*</strong>\s*'
+    r'<span[^>]*data-hp-person-links[^>]*>([\s\S]*?)</span>', re.I)
 
 
 # ============ 硬编码兜底：清缓存+网络未就绪时保证首页永不空 ============
 # 真实影片(id/名/站点img-proxy图)，点进去时网络通常已恢复，详情/播放照常解析。
+def _sub_clean(s):
+    """副标题清理（模块级，预热线程与卡片解析共用）"""
+    if not s:
+        return ""
+    s = str(s).replace("&middot;", "·").replace("&nbsp;", " ")
+    s = (s.replace("&amp;", "&").replace("&quot;", '"')
+          .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _abs_pic(raw):
+    """相对图链补绝对域名。
+
+    站点卡片 img 是 /img-proxy/?url=... 相对路径，壳子不认相对路径，
+    会渲染成「片名首字 + 色块」占位图。预热线程/硬编码兜底必须走这里
+    拼成 https://haopianwang.com/img-proxy/... 才能出真实海报。
+    """
+    if not raw:
+        return DEFAULT_PIC
+    raw = str(raw).replace("&amp;", "&").strip()
+    if raw.startswith("//"):
+        return "https:" + raw
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+    if raw.startswith("/"):
+        return HOST + raw
+    return HOST + "/" + raw
+
+
 _FALLBACK_VIDEOS = [
-    ("/voddetail/10751.html", "欢迎来龙餐馆", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260816-1%2F3dd9adf989c500c656ca0781087f7c4f.webp&w=460&output=webp&q=85"),
-    ("/voddetail/17025.html", "八仙！", "/img-proxy/?url=https%3A%2F%2Fp.lztutu.com%2Fupload%2Fvod%2F20260723-1%2F52561388fd77d838834d1ff5300b1bb9.webp&w=460&output=webp&q=85"),
-    ("/voddetail/196.html", "我的有罪之人", "/img-proxy/?url=https%3A%2F%2Fhhmage.com%2Fcover%2F43c591d089f04b624e39290f8b7fb645.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/58763.html", "两京十五日", "/img-proxy/?url=https%3A%2F%2Fp.lzp261118.com%2Fupload%2Fvod%2F20261120-1%2F45874c560d10548f37825aeb717fee7e.webp&w=460&output=webp&q=85"),
-    ("/voddetail/1302.html", "学生会也有洞！", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261004-1%2Ff295ad26eaeeb29ea6b360aa2f126a0a.webp&w=460&output=webp&q=85"),
-    ("/voddetail/59147.html", "奔跑吧大湾区篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261121-1%2Fcaa5f5d634f3e2600e65d13ff01868a6.webp&w=460&output=webp&q=85"),
-    ("/voddetail/51088.html", "新闻女王2粤语", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20251105-1%2F46ec07d7f56d5a929e4ae29902ab32df.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/55817.html", "我们与恶的距离2", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20250608-1%2Fb40c389ca367fd2dd4367e09a22aa5b0.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/1730.html", "FX战士久留美", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20260927-1%2F316e2de3ec3ab9d799df6ebc8cff6833.webp&w=460&output=webp&q=85"),
-    ("/voddetail/48789.html", "罗小黑战记学前篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261106-1%2Fa87a6349860da1ec2b957c2311d4c7a4.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/6428.html", "功夫女足", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260712-1%2F2f9451ce29b8d5e495162b928a0ec349.webp&w=460&output=webp&q=85"),
-    ("/voddetail/49988.html", "成何体统2026", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20260206-1%2F87878b8b76d7339fefad8077868531c1.webp&w=460&output=webp&q=85"),
+    ("/voddetail/10751.html", "欢迎来龙餐馆", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260816-1%2F3dd9adf989c500c656ca0781087f7c4f.webp&w=460&output=webp&q=85", "2026 · 战争犯罪 / 大陆"),
+    ("/voddetail/17025.html", "八仙！", "/img-proxy/?url=https%3A%2F%2Fp.lztutu.com%2Fupload%2Fvod%2F20260723-1%2F52561388fd77d838834d1ff5300b1bb9.webp&w=460&output=webp&q=85", "2026 · 国产动漫 / 大陆"),
+    ("/voddetail/196.html", "我的有罪之人", "/img-proxy/?url=https%3A%2F%2Fhhmage.com%2Fcover%2F43c591d089f04b624e39290f8b7fb645.jpg&w=460&output=webp&q=85", "2026 · 日韩剧 / 韩国"),
+    ("/voddetail/58763.html", "两京十五日", "/img-proxy/?url=https%3A%2F%2Fp.lzp261118.com%2Fupload%2Fvod%2F20261120-1%2F45874c560d10548f37825aeb717fee7e.webp&w=460&output=webp&q=85", "2026 · 大陆剧 / 大陆"),
+    ("/voddetail/1302.html", "学生会也有洞！", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261004-1%2Ff295ad26eaeeb29ea6b360aa2f126a0a.webp&w=460&output=webp&q=85", "2026 · 日本动漫 / 日本"),
+    ("/voddetail/59147.html", "奔跑吧大湾区篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261121-1%2Fcaa5f5d634f3e2600e65d13ff01868a6.webp&w=460&output=webp&q=85", "2026 · 大陆综艺 / 大陆"),
+    ("/voddetail/51088.html", "新闻女王2粤语", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20251105-1%2F46ec07d7f56d5a929e4ae29902ab32df.jpg&w=460&output=webp&q=85", "2025 · 港台剧 / 香港"),
+    ("/voddetail/55817.html", "我们与恶的距离2", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20250608-1%2Fb40c389ca367fd2dd4367e09a22aa5b0.jpg&w=460&output=webp&q=85", "2025 · 港台剧 / 台湾"),
+    ("/voddetail/1730.html", "FX战士久留美", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20260927-1%2F316e2de3ec3ab9d799df6ebc8cff6833.webp&w=460&output=webp&q=85", "2026 · 日本动漫 / 日本"),
+    ("/voddetail/48789.html", "罗小黑战记学前篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261106-1%2Fa87a6349860da1ec2b957c2311d4c7a4.jpg&w=460&output=webp&q=85", "2026 · 国产动漫 / 大陆"),
+    ("/voddetail/6428.html", "功夫女足", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260712-1%2F2f9451ce29b8d5e495162b928a0ec349.webp&w=460&output=webp&q=85", "2026 · 喜剧片 / 香港"),
+    ("/voddetail/49988.html", "成何体统2026", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20260206-1%2F87878b8b76d7339fefad8077868531c1.webp&w=460&output=webp&q=85", "2026 · 大陆剧 / 大陆"),
 ]
 
 # 后台预热：exec 阶段只起 daemon 线程、零等待立即返回（绝不阻塞 exec 被壳子判死）。
@@ -179,15 +215,15 @@ def _warm_worker():
             if html:
                 vids = []
                 seen = set()
-                for href, title, img in _RE_CARD.findall(html):
+                for href, title, img, sub in _RE_CARD.findall(html):
                     href = href.replace("&amp;", "&")
                     if href in seen:
                         continue
                     seen.add(href)
                     vids.append({"vod_id": href,
-                                 "vod_name": (title or href)[:100],
-                                 "vod_pic": (img or "").replace("&amp;", "&"),
-                                 "vod_remarks": ""})
+                                 "vod_name": _sub_clean(title)[:100] or href,
+                                 "vod_pic": _abs_pic(img),
+                                 "vod_remarks": _sub_clean(sub)})
                 if vids:
                     _WARM_DATA["videos"] = vids[:60]
                     return
@@ -212,8 +248,8 @@ _start_warm()  # 仅启动线程，零等待立即返回——exec 零阻塞
 
 
 def _fallback_videos():
-    return [{"vod_id": h, "vod_name": n, "vod_pic": p, "vod_remarks": ""}
-            for h, n, p in _FALLBACK_VIDEOS]
+    return [{"vod_id": h, "vod_name": n, "vod_pic": _abs_pic(p), "vod_remarks": _sub_clean(sub)}
+            for h, n, p, sub in _FALLBACK_VIDEOS]
 
 
 class Spider(Spider):
@@ -259,7 +295,8 @@ class Spider(Spider):
                 self.log("session init fail", e)
 
     # ---------- 持久缓存（冷启动保险，宁旧勿空）----------
-    _HOME_CACHE_KEY = "haopian_home"
+    # v2：旧 key 缓存的是相对路径图链（壳子渲染成首字色块），换 key 令其自然失效
+    _HOME_CACHE_KEY = "haopian_home_v2"
     _HOME_CACHE_TTL = 1800
 
     def _home_cache_get(self, ignore_ttl=False):
@@ -357,6 +394,11 @@ class Spider(Spider):
         s = (s.replace("&nbsp;", " ").replace("\xa0", " ")
               .replace("&amp;", "&").replace("&quot;", '"')
               .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
+        # 正文简介含 &ldquo;/&rdquo;/&hellip; 等命名实体，必须全量解码才与网站逐字一致
+        try:
+            s = _html.unescape(s)
+        except Exception:
+            pass
         s = re.sub(r"[ \t\r\f\v]+", " ", s)
         s = re.sub(r"\n{2,}", "\n", s)
         return s.strip()
@@ -388,7 +430,7 @@ class Spider(Spider):
         seen = set()
         if not html:
             return videos
-        for href, title, img in _RE_CARD.findall(html):
+        for href, title, img, sub in _RE_CARD.findall(html):
             href = href.replace("&amp;", "&")
             if href in seen:
                 continue
@@ -397,7 +439,7 @@ class Spider(Spider):
                 "vod_id": href,
                 "vod_name": self._clean(title)[:100] or href,
                 "vod_pic": self._pic(img) or DEFAULT_PIC,
-                "vod_remarks": "",
+                "vod_remarks": self._clean(sub),
             })
         return videos
 
@@ -567,19 +609,41 @@ class Spider(Spider):
                 if mm:
                     sub = mm.group(1).strip()
 
-        desc = self._clean(movie.get("description") or "")
+        # 简介铁律：正文 hp-summary-text 才是网站显示的完整版。
+        # ld+json 的 description 常被站点截断在半句（实测《蒸蒸日上》断在"与"字），
+        # 若优先取它，壳里简介就比网站短一截——必须正文优先、ld+json 仅兜底。
+        desc = ""
+        ms = _RE_SUMMARY.search(html)
+        if ms:
+            desc = self._clean(ms.group(1))
         if not desc:
-            ms = _RE_SUMMARY.search(html)
-            if ms:
-                desc = self._clean(ms.group(1))
+            desc = self._clean(movie.get("description") or "")
         if not desc:
             md = _RE_DESC_META.search(html)
             if md:
                 desc = self._clean(md.group(1))
         content = (INTRO_PREFIX + "\n" + desc) if desc else INTRO_PREFIX
 
-        actor = self._join_names(movie.get("actor"))
-        director = self._join_names(movie.get("director"))
+        # 演员/导演：正文 data-hp-person-links 比 ld+json 全（后者常只列5位）。
+        # 复刻网站 app.bundle.js 的 Nt()：split(/[,，、/／\s]+/) → 去重 → slice(0,10)。
+        actor = director = ""
+        for label, raw in _RE_PERSON_LINE.findall(html):
+            names = [x for x in re.split(r"[,，、/／\s]+", self._clean(raw))
+                     if x and x not in ("内详", "未知", "群星", "暂无", "佚名")]
+            seen_n, uniq = set(), []
+            for x in names:
+                if x not in seen_n:
+                    seen_n.add(x)
+                    uniq.append(x)
+            ten = ", ".join(uniq[:10])
+            if "导演" in label or "導演" in label:
+                director = ten
+            else:
+                actor = ten
+        if not actor:
+            actor = self._join_names(movie.get("actor"))
+        if not director:
+            director = self._join_names(movie.get("director"))
         year = self._clean(str(movie.get("datePublished") or ""))
         cls = self._join_names(movie.get("genre"))
 
